@@ -1,0 +1,126 @@
+# Moves a repository to the newest PHP patch of the minor it is on, and deploys
+# it. Called on a schedule by update-php.yml in this repository and in each app,
+# with the caller's own GITHUB_TOKEN: no app or secret to set up.
+#
+# A new minor (8.5 to 8.6) is never picked up here.
+name: PHP patch
+
+on:
+  workflow_call:
+    inputs:
+      dockerfile:
+        description: Its first serversideup/php or laravel-php FROM must pin version and digest
+        type: string
+        default: Dockerfile
+      context:
+        type: string
+        default: .
+      ci:
+        description: Workflow that tests a branch (needs workflow_dispatch); empty if there is none
+        type: string
+        default: ''
+      deploy:
+        description: Workflow that ships the default branch (needs workflow_dispatch)
+        type: string
+        default: deploy.yml
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      actions: write
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DOCKERFILE: ${{ inputs.dockerfile }}
+      CONTEXT: ${{ inputs.context }}
+      CI: ${{ inputs.ci }}
+      DEPLOY: ${{ inputs.deploy }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Look for a newer patch
+        id: find
+        run: |
+          digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
+
+          current=$(grep -m1 -oP '^FROM \K(serversideup/php|ghcr\.io/robertboes/laravel-php):\d+\.\d+\.\d+[^@\s]*@sha256:[0-9a-f]{64}' "$DOCKERFILE")
+          [[ ${current%@*} =~ ^(.+:)([0-9]+\.[0-9]+\.)([0-9]+)(.*)$ ]]
+          image=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]} suffix=${BASH_REMATCH[4]}
+
+          # Fails the run when the registry is unreachable, which would
+          # otherwise look like "nothing new" below.
+          digest "${current%@*}" > /dev/null
+
+          # PHP sometimes skips a patch number, so look past the next one.
+          for n in $(seq $((patch + 1)) $((patch + 5))); do
+            if found=$(digest "$image$minor$n$suffix" 2> /dev/null); then
+              version=$minor$n
+              new=$image$version$suffix@$found
+            fi
+          done
+
+          if [ -z "${version-}" ]; then
+            echo "Nothing newer than ${current%@*}." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "${current%@*} -> ${new%@*}" | tee -a "$GITHUB_STEP_SUMMARY"
+          sed -i "s|$current|$new|" "$DOCKERFILE"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # The apps' test suites run on setup-php, not on this image, so they say
+      # nothing about the new base.
+      - name: Build the image and boot it
+        if: steps.find.outputs.version
+        env:
+          VERSION: ${{ steps.find.outputs.version }}
+        run: |
+          docker build -t app -f "$DOCKERFILE" "$CONTEXT"
+          built=$(docker run --rm --entrypoint php app -r 'echo PHP_VERSION;')
+          [ "$built" = "$VERSION" ] || { echo "::error::The image has PHP $built, not $VERSION"; exit 1; }
+          docker run --rm --entrypoint sh app -c '[ ! -f artisan ] || php artisan --version'
+
+      - name: Write the script that runs a workflow and waits for it
+        if: steps.find.outputs.version
+        run: |
+          cat > "$RUNNER_TEMP/run" <<'EOF'
+          #!/usr/bin/env bash
+          # run <workflow file> <branch>
+          set -euo pipefail
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/dispatches" \
+            -f ref="$2" -F return_run_details=true --jq .workflow_run_id)
+          echo "$1 on $2: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+          while sleep 20; do
+            # A failed request is tried again; the job's timeout ends it.
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq '.status + " " + (.conclusion // "")') || continue
+            case $run in
+              'completed success') exit 0 ;;
+              completed*) echo "::error::$1 on $2: $run"; exit 1 ;;
+            esac
+          done
+          EOF
+          chmod +x "$RUNNER_TEMP/run"
+
+      - name: Test it on a branch
+        if: steps.find.outputs.version
+        env:
+          VERSION: ${{ steps.find.outputs.version }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "chore: update PHP to $VERSION" -- "$DOCKERFILE"
+          git push --force origin "HEAD:refs/heads/update-php/$VERSION"
+          [ -z "$CI" ] || "$RUNNER_TEMP/run" "$CI" "update-php/$VERSION"
+
+      # Rejected when the branch moved in the meantime: the next run starts over
+      # on top of it. A push with GITHUB_TOKEN starts no workflows, hence the
+      # explicit deploy.
+      - name: Merge and deploy
+        if: steps.find.outputs.version
+        env:
+          VERSION: ${{ steps.find.outputs.version }}
+        run: |
+          git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
+          git push origin --delete "update-php/$VERSION"
+          "$RUNNER_TEMP/run" "$DEPLOY" "$GITHUB_REF_NAME"

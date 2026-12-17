@@ -1,0 +1,19 @@
+name: Update PHP
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency: update-php
+
+jobs:
+  update:
+    uses: ./.github/workflows/php-patch.yml
+    with:
+      ci: build.yml
+      deploy: build.yml

@@ -1,5 +1,5 @@
 # Pinned by PHP version and digest; Renovate bumps both.
-FROM serversideup/php:8.5.14-fpm-nginx@sha256:af86b2abe249e58f203436b2cc165f803734c5cdfd085d46788bc2485f33a181
+FROM serversideup/php:8.5.14-fpm-nginx@sha256:40790b59ba64446e7f33ed033aa52c0b80af41f003055ef03a5662ea76fb5536
 
 USER root
 RUN install-php-extensions intl bcmath
